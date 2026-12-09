@@ -69,13 +69,15 @@ jobs:
 
       - name: Run Trivy Container Vulnerability Scan
         if: steps.train_step.outcome == 'success'
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: 'mlops-ml-service:${{ github.sha }}'
-          format: 'table'
-          exit-code: '0'
-          ignore-unfixed: true
-          severity: 'CRITICAL,HIGH'
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image \
+            --format table \
+            --exit-code 0 \
+            --ignore-unfixed \
+            --severity CRITICAL,HIGH \
+            mlops-ml-service:${{ github.sha }}
 
       - name: Notify Spring Boot Backend (PASSED)
         if: steps.train_step.outcome == 'success' && github.event_name == 'workflow_dispatch'
