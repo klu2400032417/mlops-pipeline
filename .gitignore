@@ -1,0 +1,6 @@
+WORKSPACE/.metadata/
+**/target/
+**/node_modules/
+**/artifacts/
+**/__pycache__/
+.env

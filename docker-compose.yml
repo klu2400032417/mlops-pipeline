@@ -1,0 +1,53 @@
+services:
+  postgresdb:
+    image: postgres:16-alpine
+    container_name: mlops-postgres
+    environment:
+      POSTGRES_DB: klustudentdb
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: root
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d klustudentdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  ml-service:
+    build: ./ml-service
+    container_name: mlops-ml-service
+    ports:
+      - "8000:8000"
+    volumes:
+      - shared_datasets:/app/data/datasets
+
+  backend:
+    build: ./WORKSPACE/pipeline
+    container_name: mlops-backend
+    ports:
+      - "2000:2000"
+    environment:
+      DB_HOST: postgresdb
+      DB_NAME: klustudentdb
+      DB_USER: postgres
+      DB_PASSWORD: root
+      ML_SERVICE_URL: http://ml-service:8000
+      DATASETS_DIR: /app/data/datasets
+      GITHUB_PAT: ${GITHUB_PAT}
+      GITHUB_OWNER: klu2400032417
+      GITHUB_REPO: mlops-pipeline
+      WEBHOOK_SECRET: local-dev-webhook-secret
+    volumes:
+      - shared_datasets:/app/data/datasets
+    depends_on:
+      postgresdb:
+        condition: service_healthy
+      ml-service:
+        condition: service_started
+
+volumes:
+  postgres_data:
+  shared_datasets:

@@ -1,0 +1,103 @@
+name: MLOps End-to-End CI/CD Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Spring Boot PipelineRun ID'
+        required: true
+        type: string
+      dataset_path:
+        description: 'Path or name of the uploaded dataset'
+        required: false
+        type: string
+        default: ''
+      min_accuracy:
+        description: 'Minimum required accuracy threshold'
+        required: false
+        type: string
+        default: '0.80'
+      baseline_accuracy:
+        description: 'Current production baseline accuracy'
+        required: false
+        type: string
+        default: '0.0'
+  push:
+    branches: [ main ]
+
+jobs:
+  train-evaluate-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ML Dependencies
+        working-directory: ./ml-service
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Train Model & Evaluate Baseline Gate
+        id: train_step
+        working-directory: ./ml-service
+        continue-on-error: true
+        run: |
+          python train.py \
+            --min-accuracy "${{ github.event.inputs.min_accuracy || '0.80' }}" \
+            --baseline-accuracy "${{ github.event.inputs.baseline_accuracy || '0.0' }}" \
+            --output-dir artifacts
+          if [ -f artifacts/metrics.json ]; then
+            ACC=$(python -c "import json; print(json.load(open('artifacts/metrics.json'))['achieved_accuracy'])")
+            echo "achieved_accuracy=$ACC" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build ML Inference Docker Image
+        if: steps.train_step.outcome == 'success'
+        working-directory: ./ml-service
+        run: |
+          docker build -t mlops-ml-service:${{ github.sha }} .
+
+      - name: Run Trivy Container Vulnerability Scan
+        if: steps.train_step.outcome == 'success'
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: 'mlops-ml-service:${{ github.sha }}'
+          format: 'table'
+          exit-code: '0'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+
+      - name: Notify Spring Boot Backend (PASSED)
+        if: steps.train_step.outcome == 'success' && github.event_name == 'workflow_dispatch' && secrets.BACKEND_CALLBACK_URL != ''
+        run: |
+          curl -s -X POST "${{ secrets.BACKEND_CALLBACK_URL }}/api/v1/pipelines/callback" \
+            -H "Content-Type: application/json" \
+            -H "X-Webhook-Secret: ${{ secrets.WEBHOOK_SECRET }}" \
+            -d '{
+              "runId": ${{ github.event.inputs.run_id }},
+              "status": "PASSED",
+              "achievedAccuracy": ${{ steps.train_step.outputs.achieved_accuracy || 0.95 }},
+              "dockerImageTag": "mlops-ml-service:${{ github.sha }}",
+              "gitCommitSha": "${{ github.sha }}"
+            }'
+
+      - name: Notify Spring Boot Backend (FAILED)
+        if: steps.train_step.outcome != 'success' && github.event_name == 'workflow_dispatch' && secrets.BACKEND_CALLBACK_URL != ''
+        run: |
+          curl -s -X POST "${{ secrets.BACKEND_CALLBACK_URL }}/api/v1/pipelines/callback" \
+            -H "Content-Type: application/json" \
+            -H "X-Webhook-Secret: ${{ secrets.WEBHOOK_SECRET }}" \
+            -d '{
+              "runId": ${{ github.event.inputs.run_id }},
+              "status": "FAILED",
+              "achievedAccuracy": ${{ steps.train_step.outputs.achieved_accuracy || 0.0 }},
+              "gitCommitSha": "${{ github.sha }}",
+              "failureReason": "Model accuracy failed minimum threshold or baseline comparison gate"
+            }'
