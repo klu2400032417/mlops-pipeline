@@ -85,17 +85,20 @@ jobs:
           CALLBACK_URL: ${{ secrets.BACKEND_CALLBACK_URL }}
           WEBHOOK_SEC: ${{ secrets.WEBHOOK_SECRET }}
         run: |
-          if [ -n "$CALLBACK_URL" ]; then
-            curl -s -X POST "$CALLBACK_URL/api/v1/pipelines/callback" \
+          CLEAN_URL=$(echo "$CALLBACK_URL" | tr -d '[:space:]')
+          CLEAN_SEC=$(echo "$WEBHOOK_SEC" | tr -d '[:space:]')
+          if [ -n "$CLEAN_URL" ]; then
+            PAYLOAD=$(jq -n \
+              --argjson runId "${{ inputs.run_id }}" \
+              --arg status "PASSED" \
+              --argjson acc "${{ steps.train_step.outputs.achieved_accuracy || 0.95 }}" \
+              --arg tag "mlops-ml-service:${{ github.sha }}" \
+              --arg sha "${{ github.sha }}" \
+              '{runId: $runId, status: $status, achievedAccuracy: $acc, dockerImageTag: $tag, gitCommitSha: $sha}')
+            curl -sS -f --max-time 20 -X POST "$CLEAN_URL/api/v1/pipelines/callback" \
               -H "Content-Type: application/json" \
-              -H "X-Webhook-Secret: $WEBHOOK_SEC" \
-              -d '{
-                "runId": ${{ inputs.run_id }},
-                "status": "PASSED",
-                "achievedAccuracy": ${{ steps.train_step.outputs.achieved_accuracy || 0.95 }},
-                "dockerImageTag": "mlops-ml-service:${{ github.sha }}",
-                "gitCommitSha": "${{ github.sha }}"
-              }'
+              -H "X-Webhook-Secret: $CLEAN_SEC" \
+              -d "$PAYLOAD"
           else
             echo "BACKEND_CALLBACK_URL secret not configured; skipping remote callback."
           fi
@@ -106,15 +109,18 @@ jobs:
           CALLBACK_URL: ${{ secrets.BACKEND_CALLBACK_URL }}
           WEBHOOK_SEC: ${{ secrets.WEBHOOK_SECRET }}
         run: |
-          if [ -n "$CALLBACK_URL" ]; then
-            curl -s -X POST "$CALLBACK_URL/api/v1/pipelines/callback" \
+          CLEAN_URL=$(echo "$CALLBACK_URL" | tr -d '[:space:]')
+          CLEAN_SEC=$(echo "$WEBHOOK_SEC" | tr -d '[:space:]')
+          if [ -n "$CLEAN_URL" ]; then
+            PAYLOAD=$(jq -n \
+              --argjson runId "${{ inputs.run_id }}" \
+              --arg status "FAILED" \
+              --argjson acc "${{ steps.train_step.outputs.achieved_accuracy || 0.0 }}" \
+              --arg sha "${{ github.sha }}" \
+              --arg reason "Model accuracy failed minimum threshold or baseline comparison gate" \
+              '{runId: $runId, status: $status, achievedAccuracy: $acc, gitCommitSha: $sha, failureReason: $reason}')
+            curl -sS -f --max-time 20 -X POST "$CLEAN_URL/api/v1/pipelines/callback" \
               -H "Content-Type: application/json" \
-              -H "X-Webhook-Secret: $WEBHOOK_SEC" \
-              -d '{
-                "runId": ${{ inputs.run_id }},
-                "status": "FAILED",
-                "achievedAccuracy": ${{ steps.train_step.outputs.achieved_accuracy || 0.0 }},
-                "gitCommitSha": "${{ github.sha }}",
-                "failureReason": "Model accuracy failed minimum threshold or baseline comparison gate"
-              }'
+              -H "X-Webhook-Secret: $CLEAN_SEC" \
+              -d "$PAYLOAD"
           fi
