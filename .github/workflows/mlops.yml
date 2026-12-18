@@ -1,0 +1,192 @@
+name: MLOps End-to-End CI/CD Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Spring Boot PipelineRun ID'
+        required: true
+        type: string
+      dataset_path:
+        description: 'Path of the dataset within runner workspace (defaults to checked-in sample CSV on CI)'
+        required: false
+        type: string
+        default: ''
+      target_column:
+        description: 'Explicit target column name'
+        required: false
+        type: string
+        default: ''
+      algorithm:
+        description: 'Selected predefined algorithm ID'
+        required: false
+        type: string
+        default: ''
+      min_accuracy:
+        description: 'Minimum required quality gate threshold'
+        required: false
+        type: string
+        default: '0.80'
+      baseline_accuracy:
+        description: 'Current production baseline score'
+        required: false
+        type: string
+        default: '0.0'
+  push:
+    branches: [ main ]
+
+jobs:
+  train-evaluate-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ML Dependencies
+        working-directory: ./ml-service
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run FastAPI Unit & Security Tests
+        working-directory: ./ml-service
+        run: pytest -q
+
+      - name: Train Model & Evaluate Baseline Gate
+        id: train_step
+        working-directory: ./ml-service
+        continue-on-error: true
+        env:
+          INPUT_DATASET: ${{ inputs.dataset_path }}
+          TARGET_COL: ${{ inputs.target_column }}
+          ALGO: ${{ inputs.algorithm }}
+          MIN_ACC: ${{ inputs.min_accuracy || '0.80' }}
+          BASE_ACC: ${{ inputs.baseline_accuracy || '0.0' }}
+        run: |
+          DEFAULT_SAMPLE="../WORKSPACE/pipeline/data/datasets/600ac44f23c2_Iris.csv"
+          if [ -n "$INPUT_DATASET" ] && [ -f "$INPUT_DATASET" ]; then
+            DS_PATH="$INPUT_DATASET"
+          else
+            DS_PATH="$DEFAULT_SAMPLE"
+          fi
+          EXTRA_ARGS=""
+          if [ -n "$TARGET_COL" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --target-column $TARGET_COL"
+          fi
+          if [ -n "$ALGO" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --algorithm $ALGO"
+          fi
+          python train.py \
+            --dataset "$DS_PATH" \
+            --min-accuracy "$MIN_ACC" \
+            --baseline-accuracy "$BASE_ACC" \
+            --output-dir artifacts \
+            $EXTRA_ARGS
+          if [ -f artifacts/metrics.json ]; then
+            ACC=$(python -c "import json; print(json.load(open('artifacts/metrics.json'))['primary_metric_value'])")
+            echo "achieved_accuracy=$ACC" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build ML Inference Docker Image
+        if: steps.train_step.outcome == 'success'
+        working-directory: ./ml-service
+        run: |
+          docker build -t mlops-ml-service:${{ github.sha }} .
+
+      - name: Run Trivy Container Vulnerability Scan (JSON Summary + Table)
+        id: trivy_step
+        if: steps.train_step.outcome == 'success'
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image \
+            --format table \
+            --exit-code 0 \
+            --ignore-unfixed \
+            --severity CRITICAL,HIGH,MEDIUM,LOW \
+            mlops-ml-service:${{ github.sha }}
+
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$(pwd)":/scanout \
+            aquasec/trivy:latest image \
+            --format json \
+            --output /scanout/trivy-report.json \
+            --exit-code 0 \
+            --ignore-unfixed \
+            mlops-ml-service:${{ github.sha }}
+
+          SUMMARY=$(python -c "
+          import json
+          counts = {'critical': 0, 'high': 0, 'medium': 0, 'low': 0}
+          try:
+              data = json.load(open('trivy-report.json'))
+              for r in data.get('Results', []) or []:
+                  for v in r.get('Vulnerabilities', []) or []:
+                      sev = (v.get('Severity') or '').lower()
+                      if sev in counts:
+                          counts[sev] += 1
+          except Exception:
+              pass
+          print(json.dumps(counts))
+          ")
+          echo "summary_json=$SUMMARY" >> $GITHUB_OUTPUT
+
+      - name: Notify Spring Boot Backend (PASSED)
+        if: steps.train_step.outcome == 'success' && github.event_name == 'workflow_dispatch'
+        env:
+          CALLBACK_URL: ${{ secrets.BACKEND_CALLBACK_URL }}
+          WEBHOOK_SEC: ${{ secrets.WEBHOOK_SECRET }}
+          TRIVY_JSON: ${{ steps.trivy_step.outputs.summary_json || '{"critical":0,"high":0,"medium":0,"low":0}' }}
+        run: |
+          CLEAN_URL=$(echo "$CALLBACK_URL" | tr -d '[:space:]')
+          CLEAN_SEC=$(echo "$WEBHOOK_SEC" | tr -d '[:space:]')
+          METRICS_JSON="{}"
+          if [ -f ml-service/artifacts/metrics.json ]; then
+            METRICS_JSON=$(cat ml-service/artifacts/metrics.json)
+          fi
+          if [ -n "$CLEAN_URL" ]; then
+            PAYLOAD=$(jq -n \
+              --argjson runId "${{ inputs.run_id }}" \
+              --arg status "PASSED" \
+              --argjson acc "${{ steps.train_step.outputs.achieved_accuracy || 0.0 }}" \
+              --arg tag "mlops-ml-service:${{ github.sha }}" \
+              --arg sha "${{ github.sha }}" \
+              --argjson metrics "$METRICS_JSON" \
+              --argjson trivy "$TRIVY_JSON" \
+              '{runId: $runId, status: $status, achievedAccuracy: $acc, dockerImageTag: $tag, gitCommitSha: $sha, metrics: $metrics, trivySummary: $trivy}')
+            curl -sS -f --max-time 20 -X POST "$CLEAN_URL/api/v1/pipelines/callback" \
+              -H "Content-Type: application/json" \
+              -H "X-Webhook-Secret: $CLEAN_SEC" \
+              -d "$PAYLOAD"
+          else
+            echo "BACKEND_CALLBACK_URL secret not configured; skipping remote callback."
+          fi
+
+      - name: Notify Spring Boot Backend (FAILED)
+        if: steps.train_step.outcome != 'success' && github.event_name == 'workflow_dispatch'
+        env:
+          CALLBACK_URL: ${{ secrets.BACKEND_CALLBACK_URL }}
+          WEBHOOK_SEC: ${{ secrets.WEBHOOK_SECRET }}
+        run: |
+          CLEAN_URL=$(echo "$CALLBACK_URL" | tr -d '[:space:]')
+          CLEAN_SEC=$(echo "$WEBHOOK_SEC" | tr -d '[:space:]')
+          if [ -n "$CLEAN_URL" ]; then
+            PAYLOAD=$(jq -n \
+              --argjson runId "${{ inputs.run_id }}" \
+              --arg status "FAILED" \
+              --argjson acc "${{ steps.train_step.outputs.achieved_accuracy || 0.0 }}" \
+              --arg sha "${{ github.sha }}" \
+              --arg reason "Model evaluation failed minimum threshold or baseline comparison gate" \
+              '{runId: $runId, status: $status, achievedAccuracy: $acc, gitCommitSha: $sha, failureReason: $reason}')
+            curl -sS -f --max-time 20 -X POST "$CLEAN_URL/api/v1/pipelines/callback" \
+              -H "Content-Type: application/json" \
+              -H "X-Webhook-Secret: $CLEAN_SEC" \
+              -d "$PAYLOAD"
+          fi
